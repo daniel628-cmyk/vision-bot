@@ -22,7 +22,7 @@ if not TOKEN:
 
 bot = telebot.TeleBot(TOKEN)
 
-# Admin user ID for /stats
+# Admin user ID for /stats and /broadcast
 ADMIN_ID = 5544893200
 
 # Required Channel Configuration
@@ -39,6 +39,11 @@ conn.commit()
 def add_user(user_id):
     cursor.execute('INSERT OR IGNORE INTO users (user_id) VALUES (?)', (user_id,))
     conn.commit()
+
+
+def get_all_users():
+    cursor.execute('SELECT user_id FROM users')
+    return [row[0] for row in cursor.fetchall()]
 
 
 def is_channel_member(user_id):
@@ -221,6 +226,42 @@ def translate_chunk(chunk, target_lang, retries=2):
     raise last_error
 
 
+def send_broadcast_message(admin_chat_id, text_to_send):
+    """Send a broadcast message to all stored users."""
+    users = get_all_users()
+    if not users:
+        bot.send_message(admin_chat_id, "⚠️ በዳታቤዝ ውስጥ የተመዘገበ ተጠቃሚ የለም።")
+        return
+
+    status_msg = bot.send_message(
+        admin_chat_id,
+        f"📣 መልዕክቱን ለ {len(users)} ተጠቃሚዎች በመላክ ላይ ነኝ...",
+    )
+
+    sent_count = 0
+    failed_count = 0
+
+    for uid in users:
+        try:
+            bot.send_message(uid, text_to_send)
+            sent_count += 1
+            time.sleep(0.05)
+        except Exception as e:
+            failed_count += 1
+            print(f"[BROADCAST FAIL] user_id={uid}: {e}")
+
+    report = (
+        "✅ የመልዕክት ስርጭት (Broadcast) ተጠናቋል!\n\n"
+        f"👥 አጠቃላይ ተጠቃሚዎች: {len(users)}\n"
+        f"✉️ የደረሳቸው: {sent_count}\n"
+        f"⚠️ ያልደረሳቸው (Blocked/Inactive): {failed_count}"
+    )
+    try:
+        bot.edit_message_text(report, chat_id=admin_chat_id, message_id=status_msg.message_id)
+    except Exception:
+        bot.send_message(admin_chat_id, report)
+
+
 # --- Join Check Callback ---
 @bot.callback_query_handler(func=lambda call: call.data == "check_join")
 def check_join_callback(call):
@@ -283,7 +324,7 @@ def send_welcome(message):
     bot.send_message(message.chat.id, welcome_text, reply_markup=markup)
 
 
-# --- About, Help & Stats Commands ---
+# --- About, Help, Stats & Broadcast Commands ---
 @bot.message_handler(commands=['about'])
 def about_command(message):
     if not ensure_joined(message):
@@ -316,7 +357,8 @@ def help_command(message):
         "➻ ጽሑፍ ያለበትን ምስል ይላኩ።\n\n"
         "/start - ቦቱን ለማስጀመር\n"
         "/about - ስለ ቦቱ ለማወቅ\n"
-        "/stats - የተጠቃሚዎች ቁጥር (Admin ብቻ)"
+        "/stats - የተጠቃሚዎች ቁጥር (Admin ብቻ)\n"
+        "/broadcast - ለሁሉም ተጠቃሚ መልዕክት መላክ (Admin ብቻ)"
     )
     bot.send_message(message.chat.id, help_text)
 
@@ -336,6 +378,23 @@ def stats_command(message):
         bot.send_message(message.chat.id, stats_text)
     else:
         bot.send_message(message.chat.id, "⚠️ ይቅርታ! ይህን ትዕዛዝ መጠቀም የሚችለው Admin ብቻ ነው።")
+
+
+@bot.message_handler(commands=['broadcast'])
+def broadcast_command(message):
+    if message.from_user.id != ADMIN_ID:
+        bot.send_message(message.chat.id, "⚠️ ይቅርታ! ይህን ትዕዛዝ መጠቀም የሚችለው Admin ብቻ ነው።")
+        return
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) == 2 and parts[1].strip():
+        send_broadcast_message(message.chat.id, parts[1].strip())
+    else:
+        user_states[message.chat.id] = 'waiting_for_broadcast'
+        bot.send_message(
+            message.chat.id,
+            "📣 ለሁሉም ተጠቃሚዎች የሚላከውን መልዕክት አሁን ይጻፉ (ለመሰረዝ /cancel ይበሉ)፦",
+        )
 
 
 # --- OCR ---
@@ -381,6 +440,14 @@ def handle_image(message):
 # --- Text Translation Handler ---
 @bot.message_handler(func=lambda message: bool(message.text))
 def handle_text(message):
+    if user_states.get(message.chat.id) == 'waiting_for_broadcast' and message.from_user.id == ADMIN_ID:
+        user_states[message.chat.id] = None
+        if message.text.strip() == '/cancel':
+            bot.send_message(message.chat.id, "❌ የመልዕክት ስርጭቱ ተሰርዟል።")
+            return
+        send_broadcast_message(message.chat.id, message.text)
+        return
+
     if not ensure_joined(message):
         return
     if message.text.startswith('/'):
@@ -438,3 +505,4 @@ def lang_callback(call):
 if __name__ == '__main__':
     print('Vision Translator Bot is starting...')
     bot.infinity_polling(timeout=60, long_polling_timeout=60)
+    
