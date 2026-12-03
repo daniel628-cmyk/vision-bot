@@ -25,6 +25,10 @@ bot = telebot.TeleBot(TOKEN)
 # Admin user ID for /stats
 ADMIN_ID = 5544893200
 
+# Required Channel Configuration
+REQUIRED_CHANNEL = "@ethio_vision_tools"
+REQUIRED_CHANNEL_URL = "https://t.me/ethio_vision_tools"
+
 # --- Database Setup ---
 conn = sqlite3.connect('users.db', check_same_thread=False)
 cursor = conn.cursor()
@@ -35,6 +39,64 @@ conn.commit()
 def add_user(user_id):
     cursor.execute('INSERT OR IGNORE INTO users (user_id) VALUES (?)', (user_id,))
     conn.commit()
+
+
+def is_channel_member(user_id):
+    """Check whether user_id is a member/admin/creator of REQUIRED_CHANNEL."""
+    try:
+        member = bot.get_chat_member(REQUIRED_CHANNEL, user_id)
+        return member.status in ("member", "administrator", "creator")
+    except Exception as e:
+        print(f"[CHANNEL CHECK ERROR] user_id={user_id}: {e}")
+        return False
+
+
+def send_join_prompt(chat_id, reply_to_message_id=None):
+    """Send channel join prompt with Join and Check Join buttons."""
+    join_text = (
+        "⚠️ ቦቱን ለመጠቀም መጀመሪያ የእኛን ቻናል ይቀላቀሉ!\n\n"
+        f"📢 ቻናል: {REQUIRED_CHANNEL}\n\n"
+        "1️⃣ ከታች ያለውን **Join Channel** በተን ተጭነው ቻናሉን ይቀላቀሉ።\n"
+        "2️⃣ ከዚያ **✅ የተቀላቀልኩት (Check)** የሚለውን ይጫኑ።"
+    )
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    btn_join = types.InlineKeyboardButton("📢 Join Channel", url=REQUIRED_CHANNEL_URL)
+    btn_check = types.InlineKeyboardButton("✅ የተቀላቀልኩት (Check)", callback_data="check_join")
+    markup.add(btn_join, btn_check)
+    bot.send_message(
+        chat_id,
+        join_text,
+        reply_markup=markup,
+        reply_to_message_id=reply_to_message_id,
+    )
+
+
+def ensure_joined(message_or_call):
+    """Return True if user joined REQUIRED_CHANNEL, otherwise send join prompt and return False."""
+    if isinstance(message_or_call, types.CallbackQuery):
+        user_id = message_or_call.from_user.id
+        chat_id = message_or_call.message.chat.id
+        if is_channel_member(user_id):
+            add_user(user_id)
+            return True
+        try:
+            bot.answer_callback_query(
+                message_or_call.id,
+                "⚠️ መጀመሪያ ቻናሉን ይቀላቀሉ!",
+                show_alert=True,
+            )
+        except Exception:
+            pass
+        send_join_prompt(chat_id)
+        return False
+    else:
+        user_id = message_or_call.from_user.id
+        chat_id = message_or_call.chat.id
+        if is_channel_member(user_id):
+            add_user(user_id)
+            return True
+        send_join_prompt(chat_id, reply_to_message_id=message_or_call.message_id)
+        return False
 
 
 # --- State Trackers ---
@@ -127,6 +189,9 @@ def translate_chunk(chunk, target_lang, retries=2):
             raise ValueError("GoogleTranslator returned empty text.")
         except Exception as e:
             last_error = e
+            err_msg = str(e)
+            if "TooManyRequests" in err_msg or "too many requests" in err_msg.lower():
+                break
             print(f"[GoogleTranslator attempt {attempt}/{retries}] target={target_lang}: {e}")
             if attempt < retries:
                 time.sleep(1.5)
@@ -156,10 +221,48 @@ def translate_chunk(chunk, target_lang, retries=2):
     raise last_error
 
 
+# --- Join Check Callback ---
+@bot.callback_query_handler(func=lambda call: call.data == "check_join")
+def check_join_callback(call):
+    user_id = call.from_user.id
+    chat_id = call.message.chat.id
+    if is_channel_member(user_id):
+        add_user(user_id)
+        bot.answer_callback_query(call.id, "✅ እናመሰግናለን! ቻናሉን ተቀላቅለዋል።")
+        try:
+            bot.delete_message(chat_id, call.message.message_id)
+        except Exception:
+            pass
+        user_name = call.from_user.first_name or 'there'
+        welcome_text = (
+            f"🌟 👋 {user_name} እንኳን በደህና መጡ!! 🌟\n\n"
+            "ይህ ቦት ሁለት ጠቃሚ ነገሮች ያደርግልዎታል፦\n"
+            "1️⃣ ጽሁፍ በቋንቋ መቀየር (ትርጉም)\n"
+            "2️⃣ ከምስል ጽሁፍ መውጣት (OCR)\n\n"
+            "📝 ትርጉም ለማድረግ:\n"
+            "➻ የሚፈልጉትን ጽሑፍ ይላኩ፤ ከዚያ ከስር ቋንቋ ይምረጡ።\n"
+            "➻ ምስል ለመቀየር OCR የሚለውን ይጫኑ፤ ከዚያ ምስል ይላኩ።"
+        )
+        markup = types.InlineKeyboardMarkup(row_width=2)
+        btn1 = types.InlineKeyboardButton("📺 Our Channel", url=REQUIRED_CHANNEL_URL)
+        btn2 = types.InlineKeyboardButton("👨‍💻 Creator", url="https://t.me/th_ug_life")
+        btn_ocr = types.InlineKeyboardButton("📸 OCR (Image to Text)", callback_data="start_ocr")
+        markup.add(btn1, btn2)
+        markup.add(btn_ocr)
+        bot.send_message(chat_id, welcome_text, reply_markup=markup)
+    else:
+        bot.answer_callback_query(
+            call.id,
+            "❌ ገና ቻናሉን አልተቀላቀሉም! መጀመሪያ Join Channel ተጭነው ይቀላቀሉ።",
+            show_alert=True,
+        )
+
+
 # --- Start Command & Welcome Message ---
 @bot.message_handler(commands=['start'])
 def send_welcome(message):
-    add_user(message.chat.id)
+    if not ensure_joined(message):
+        return
     user_name = message.from_user.first_name or 'there'
     welcome_text = (
         f"🌟 👋 {user_name} እንኳን በደህና መጡ!! 🌟\n\n"
@@ -172,7 +275,7 @@ def send_welcome(message):
     )
 
     markup = types.InlineKeyboardMarkup(row_width=2)
-    btn1 = types.InlineKeyboardButton("📺 Our Channel", url="https://t.me/ethio_vision_tools")
+    btn1 = types.InlineKeyboardButton("📺 Our Channel", url=REQUIRED_CHANNEL_URL)
     btn2 = types.InlineKeyboardButton("👨‍💻 Creator", url="https://t.me/th_ug_life")
     btn_ocr = types.InlineKeyboardButton("📸 OCR (Image to Text)", callback_data="start_ocr")
     markup.add(btn1, btn2)
@@ -183,7 +286,8 @@ def send_welcome(message):
 # --- About, Help & Stats Commands ---
 @bot.message_handler(commands=['about'])
 def about_command(message):
-    add_user(message.chat.id)
+    if not ensure_joined(message):
+        return
     about_text = (
         "ℹ️ ስለ ቦቱ (About Us)\n\n"
         "🤖 Vision Translator Bot የእለት ተእለት የትርጉም እና የጽሑፍ ልወጣ ስራዎችን ለማቃለል ነው።\n\n"
@@ -199,7 +303,8 @@ def about_command(message):
 
 @bot.message_handler(commands=['help'])
 def help_command(message):
-    add_user(message.chat.id)
+    if not ensure_joined(message):
+        return
     help_text = (
         "🆘 የእገዛ ማዕከል (Help Center)\n\n"
         "ቦቱን እንዴት መጠቀም እንደሚችሉ:\n\n"
@@ -218,7 +323,8 @@ def help_command(message):
 
 @bot.message_handler(commands=['stats'])
 def stats_command(message):
-    add_user(message.chat.id)
+    if not ensure_joined(message):
+        return
     if message.chat.id == ADMIN_ID:
         cursor.execute('SELECT COUNT(*) FROM users')
         count = cursor.fetchone()[0]
@@ -235,6 +341,8 @@ def stats_command(message):
 # --- OCR ---
 @bot.callback_query_handler(func=lambda call: call.data == "start_ocr")
 def ocr_callback(call):
+    if not ensure_joined(call):
+        return
     user_states[call.message.chat.id] = 'waiting_for_image'
     bot.answer_callback_query(call.id)
     bot.send_message(call.message.chat.id, "📸 እሺ! ጽሑፍ ያለበትን ምስል አሁን ይላኩልኝ...")
@@ -242,7 +350,8 @@ def ocr_callback(call):
 
 @bot.message_handler(content_types=['photo'])
 def handle_image(message):
-    add_user(message.chat.id)
+    if not ensure_joined(message):
+        return
     if user_states.get(message.chat.id) != 'waiting_for_image':
         bot.reply_to(message, "⚠️ ምስልን ወደ ጽሑፍ ለመቀየር /start ብለው 📸 OCR ቁልፍን ይጫኑ።")
         return
@@ -272,7 +381,8 @@ def handle_image(message):
 # --- Text Translation Handler ---
 @bot.message_handler(func=lambda message: bool(message.text))
 def handle_text(message):
-    add_user(message.chat.id)
+    if not ensure_joined(message):
+        return
     if message.text.startswith('/'):
         return
 
@@ -285,6 +395,8 @@ def handle_text(message):
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("lang_"))
 def lang_callback(call):
+    if not ensure_joined(call):
+        return
     chat_id = call.message.chat.id
     target_lang = call.data.split("_", 1)[1]
     original_text = user_texts.get(chat_id)
