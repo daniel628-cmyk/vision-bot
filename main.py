@@ -1,8 +1,11 @@
 import os
 import io
+import json
 import time
 import sqlite3
 import traceback
+import urllib.parse
+import urllib.request
 
 import telebot
 from telebot import types
@@ -83,8 +86,37 @@ def split_telegram_text(text, limit=4000):
     return parts
 
 
+def _translate_via_gtx(chunk, target_lang, timeout=10):
+    """Fallback request using Google's public gtx endpoint."""
+    params = urllib.parse.urlencode({
+        "client": "gtx",
+        "sl": "auto",
+        "tl": target_lang,
+        "dt": "t",
+        "q": chunk,
+    })
+    url = f"https://translate.googleapis.com/translate_a/single?{params}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    if not data or not data[0]:
+        raise ValueError("Empty response from gtx endpoint.")
+
+    translated_parts = [item[0] for item in data[0] if item and item[0]]
+    result = "".join(translated_parts).strip()
+    if not result:
+        raise ValueError("Blank translation from gtx endpoint.")
+    return result
+
+
 def translate_chunk(chunk, target_lang, retries=2):
-    """Translate a single text chunk using GoogleTranslator with fallback and retries."""
+    """Translate a single text chunk using GoogleTranslator with fallbacks and retries."""
     last_error = None
 
     for attempt in range(1, retries + 1):
@@ -97,9 +129,16 @@ def translate_chunk(chunk, target_lang, retries=2):
             last_error = e
             print(f"[GoogleTranslator attempt {attempt}/{retries}] target={target_lang}: {e}")
             if attempt < retries:
-                time.sleep(1)
+                time.sleep(1.5)
 
-    # Fallback translator if GoogleTranslator fails or blocks the server IP
+    # Fallback 1: Public gtx endpoint
+    try:
+        return _translate_via_gtx(chunk, target_lang)
+    except Exception as gtx_err:
+        last_error = gtx_err
+        print(f"[GTX fallback] target={target_lang}: {gtx_err}")
+
+    # Fallback 2: MyMemoryTranslator
     try:
         fallback_target = target_lang
         if target_lang == "om":
@@ -107,10 +146,11 @@ def translate_chunk(chunk, target_lang, retries=2):
         elif target_lang == "ti":
             fallback_target = "tir"
 
-        translated = MyMemoryTranslator(source='autodetect', target=fallback_target).translate(chunk)
+        translated = MyMemoryTranslator(source='auto', target=fallback_target).translate(chunk)
         if translated and translated.strip():
             return translated.strip()
     except Exception as fallback_err:
+        last_error = fallback_err
         print(f"[MyMemoryTranslator fallback] target={target_lang}: {fallback_err}")
 
     raise last_error
