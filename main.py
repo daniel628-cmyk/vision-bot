@@ -1,5 +1,6 @@
 import os
 import io
+import time
 import sqlite3
 import traceback
 
@@ -7,7 +8,7 @@ import telebot
 from telebot import types
 import pytesseract
 from PIL import Image
-from deep_translator import GoogleTranslator
+from deep_translator import GoogleTranslator, MyMemoryTranslator
 
 # --- Tesseract Configuration ---
 pytesseract.pytesseract.tesseract_cmd = '/usr/bin/tesseract'
@@ -47,8 +48,8 @@ LANGUAGES = [
 ]
 
 
-def split_text(text, limit=4500):
-    """Split long input into chunks suitable for deep-translator."""
+def split_text(text, limit=4000):
+    """Split long input into chunks suitable for translators."""
     chunks = []
     remaining = text.strip()
     while remaining:
@@ -80,6 +81,39 @@ def split_telegram_text(text, limit=4000):
     if remaining:
         parts.append(remaining)
     return parts
+
+
+def translate_chunk(chunk, target_lang, retries=2):
+    """Translate a single text chunk using GoogleTranslator with fallback and retries."""
+    last_error = None
+
+    for attempt in range(1, retries + 1):
+        try:
+            translated = GoogleTranslator(source='auto', target=target_lang).translate(chunk)
+            if translated and translated.strip():
+                return translated.strip()
+            raise ValueError("GoogleTranslator returned empty text.")
+        except Exception as e:
+            last_error = e
+            print(f"[GoogleTranslator attempt {attempt}/{retries}] target={target_lang}: {e}")
+            if attempt < retries:
+                time.sleep(1)
+
+    # Fallback translator if GoogleTranslator fails or blocks the server IP
+    try:
+        fallback_target = target_lang
+        if target_lang == "om":
+            fallback_target = "orm"
+        elif target_lang == "ti":
+            fallback_target = "tir"
+
+        translated = MyMemoryTranslator(source='autodetect', target=fallback_target).translate(chunk)
+        if translated and translated.strip():
+            return translated.strip()
+    except Exception as fallback_err:
+        print(f"[MyMemoryTranslator fallback] target={target_lang}: {fallback_err}")
+
+    raise last_error
 
 
 # --- Start Command & Welcome Message ---
@@ -215,7 +249,7 @@ def lang_callback(call):
     target_lang = call.data.split("_", 1)[1]
     original_text = user_texts.get(chat_id)
 
-    if not original_text:
+    if not original_text or not original_text.strip():
         bot.answer_callback_query(call.id, "⚠️ ጽሑፉ አልተገኘም፤ እባክዎ እንደገና ይላኩ።")
         return
 
@@ -225,24 +259,26 @@ def lang_callback(call):
     try:
         source_chunks = split_text(original_text)
         translated_chunks = []
-        translator = GoogleTranslator(source='auto', target=target_lang)
         for chunk in source_chunks:
-            translated_part = translator.translate(chunk)
-            if translated_part is None:
-                raise RuntimeError('GoogleTranslator returned an empty result.')
+            translated_part = translate_chunk(chunk, target_lang, retries=2)
             translated_chunks.append(translated_part)
 
         lang_name = next((name for name, code in LANGUAGES if code == target_lang), target_lang)
-        result = f"🌍 ትርጉም ({lang_name}):\n\n" + "\n".join(translated_chunks)
+        result = f"🌍 ትርጉም ({lang_name}):\n\n" + "\n\n".join(translated_chunks)
         output_parts = split_telegram_text(result)
         bot.edit_message_text(output_parts[0], chat_id=chat_id, message_id=call.message.message_id)
         for part in output_parts[1:]:
             bot.send_message(chat_id, part)
     except Exception:
-        print('TRANSLATION ERROR:')
+        print(f"TRANSLATION ERROR (target_lang={target_lang}):")
         traceback.print_exc()
         try:
-            bot.edit_message_text("❌ ይቅርታ! ጽሑፉን መተርጎም አልተቻለም። እባክዎ ቆይተው እንደገና ይሞክሩ።", chat_id=chat_id, message_id=call.message.message_id)
+            bot.edit_message_text(
+                "❌ ይቅርታ! ጽሑፉን መተርጎም አልተቻለም።\n"
+                "💡 እባክዎ ትንሽ ቆይተው እንደገና ይሞክሩ።",
+                chat_id=chat_id,
+                message_id=call.message.message_id,
+            )
         except Exception:
             traceback.print_exc()
 
